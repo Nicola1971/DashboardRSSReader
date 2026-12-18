@@ -1,7 +1,7 @@
 <?php
 /**
  * DashboardRSS - widget RSS per la dashboard di Evolution CMS
- * Compatibile PHP 7.4 - 8.4, Evo 1.4.x e 3.x
+ * Compatibile PHP 7.4 - 8.4, Evo 1.4.x e 3.x (SimplePie o dg/rss-php)
  */
 if (!defined('MODX_BASE_PATH')) { die('What are you doing? Get out of here!'); }
 
@@ -98,63 +98,126 @@ if ($pluginid > 0 && $modx->hasPermission('edit_plugin')) {
 $modx->setPlaceholder('button_pl_config', $button_pl_config);
 
 // --- Feed ---
-$rssoutput = '';
+// Librerie supportate:
+//  - SimplePie (Evo 1.4.x, Evo 3.0-3.3)
+//  - dg/rss-php, classe \Feed (Evo 3.5+, il core non include più SimplePie)
+$feedCache = MODX_BASE_PATH . 'assets/cache/rss';
+if (!is_dir($feedCache)) {
+    $perms = octdec((string)($modx->getConfig('new_folder_permissions') ?: '0755'));
+    @mkdir($feedCache, $perms ?: 0755, true);
+}
+$cacheOk = is_dir($feedCache) && is_writable($feedCache);
+
+$entries = null;   // array di ['href','title','ts','content'], null = nessuna libreria
+$feedError = false;
+
 if ($FeedUrl === '') {
     $rssoutput = '<p class="p-2">No feed URL configured.</p>';
 } else {
-    if (!class_exists('SimplePie\SimplePie')) {
+    if (!class_exists('SimplePie\SimplePie') && !class_exists('Feed')) {
         $autoload = MODX_MANAGER_PATH . 'media/rss/vendor/autoload.php';
         if (is_file($autoload)) {
             require_once $autoload;
         }
     }
 
-    if (!class_exists('SimplePie\SimplePie')) {
-        $rssoutput = '<p class="p-2">SimplePie library not found.</p>';
-    } else {
-        $feedCache = MODX_BASE_PATH . 'assets/cache/rss';
-        if (!is_dir($feedCache)) {
-            $perms = octdec((string)($modx->getConfig('new_folder_permissions') ?: '0755'));
-            @mkdir($feedCache, $perms ?: 0755, true);
-        }
-
+    if (class_exists('SimplePie\SimplePie')) {
+        $entries = array();
         $feed = new SimplePie\SimplePie();
-        if (is_dir($feedCache) && is_writable($feedCache)) {
+        if ($cacheOk) {
             $feed->set_cache_location($feedCache);
         } else {
             $feed->enable_cache(false);
         }
         $feed->set_feed_url($FeedUrl);
         $feed->init();
-        $items = $feed->get_items(0, $itemsNumber);
-
-        if (empty($items)) {
-            $rssoutput = '<p class="p-2">Failed to retrieve ' . $esc($FeedUrl) . '</p>';
-        } else {
-            $rssoutput .= '<ul>';
-            foreach ($items as $item) {
-                $href  = (string)$item->get_link();
-                $title = html_entity_decode((string)$item->get_title(), ENT_QUOTES, $charset);
-                $ts    = $item->get_date('U');
-                $pubdate = $ts ? $modx->toDateFormat((int)$ts) : '';
-
-                $description = trim(strip_tags((string)$item->get_content()));
-                $description = html_entity_decode($description, ENT_QUOTES, $charset);
-                $descriptionmore = '';
-                if (mb_strlen($description) > 300) {
-                    if (preg_match('/^\s*+(?:\S++\s*+){1,25}/u', $description, $matches)
-                        && mb_strlen($description) !== mb_strlen($matches[0])) {
-                        $description = rtrim($matches[0]);
-                        $descriptionmore = '...<br />Read <a href="' . $esc($href) . '" target="_blank" rel="noopener">more</a>.';
+        foreach ((array)$feed->get_items(0, $itemsNumber) as $item) {
+            $entries[] = array(
+                'href'    => (string)$item->get_link(),
+                'title'   => (string)$item->get_title(),
+                'ts'      => (int)$item->get_date('U'),
+                'content' => (string)$item->get_content(),
+            );
+        }
+    } elseif (class_exists('Feed')) {
+        $entries = array();
+        try {
+            if (!filter_var($FeedUrl, FILTER_VALIDATE_URL)
+                || !in_array(strtolower((string)parse_url($FeedUrl, PHP_URL_SCHEME)), array('http', 'https'), true)) {
+                throw new \InvalidArgumentException('Invalid feed URL.');
+            }
+            if ($cacheOk) {
+                \Feed::$cacheDir = $feedCache;
+                \Feed::$cacheExpire = 3600;
+            }
+            $feed = \Feed::load($FeedUrl);
+            $list = count($feed->item) ? $feed->item : $feed->entry;
+            foreach ($list as $item) {
+                if (count($entries) >= $itemsNumber) {
+                    break;
+                }
+                $link = (string)$item->url;
+                // Atom: preferisce il link "alternate" al link "self"
+                if (isset($item->link)) {
+                    foreach ($item->link as $itemLink) {
+                        if (isset($itemLink['href'])
+                            && (!isset($itemLink['rel']) || (string)$itemLink['rel'] === 'alternate')) {
+                            $link = (string)$itemLink['href'];
+                            break;
+                        }
                     }
                 }
-
-                $rssoutput .= '<li><a href="' . $esc($href) . '" target="_blank" rel="noopener">' . $esc($title) . '</a>'
-                    . ($pubdate !== '' ? ' - <b>' . $esc($pubdate) . '</b>' : '')
-                    . '<br />' . $esc($description) . ' ' . $descriptionmore . '</li>';
+                $content = '';
+                foreach (array('content:encoded', 'content', 'description', 'summary') as $tag) {
+                    if (isset($item->{$tag}) && trim((string)$item->{$tag}) !== '') {
+                        $content = (string)$item->{$tag};
+                        break;
+                    }
+                }
+                $entries[] = array(
+                    'href'    => $link,
+                    'title'   => (string)$item->title,
+                    'ts'      => (int)$item->timestamp,
+                    'content' => $content,
+                );
             }
-            $rssoutput .= '</ul>';
+        } catch (\Throwable $ex) {
+            $feedError = true;
+        } finally {
+            error_clear_last();
         }
+    }
+
+    if ($entries === null) {
+        $rssoutput = '<p class="p-2">No RSS library found (SimplePie or dg/rss-php).</p>';
+    } elseif ($feedError || empty($entries)) {
+        $rssoutput = '<p class="p-2">Failed to retrieve ' . $esc($FeedUrl) . '</p>';
+    } else {
+        $rssoutput = '<ul>';
+        foreach ($entries as $en) {
+            $href = $en['href'];
+            if (!in_array(strtolower((string)parse_url($href, PHP_URL_SCHEME)), array('http', 'https'), true)) {
+                $href = '#';
+            }
+            $title = html_entity_decode(strip_tags($en['title']), ENT_QUOTES, $charset);
+            $pubdate = $en['ts'] > 0 ? $modx->toDateFormat($en['ts']) : '';
+
+            $description = trim(strip_tags($en['content']));
+            $description = html_entity_decode($description, ENT_QUOTES, $charset);
+            $descriptionmore = '';
+            if (mb_strlen($description) > 300) {
+                if (preg_match('/^\s*+(?:\S++\s*+){1,25}/u', $description, $matches)
+                    && mb_strlen($description) !== mb_strlen($matches[0])) {
+                    $description = rtrim($matches[0]);
+                    $descriptionmore = '...<br />Read <a href="' . $esc($href) . '" target="_blank" rel="noopener">more</a>.';
+                }
+            }
+
+            $rssoutput .= '<li><a href="' . $esc($href) . '" target="_blank" rel="noopener">' . $esc($title) . '</a>'
+                . ($pubdate !== '' ? ' - <b>' . $esc($pubdate) . '</b>' : '')
+                . '<br />' . $esc($description) . ' ' . $descriptionmore . '</li>';
+        }
+        $rssoutput .= '</ul>';
     }
 }
 
