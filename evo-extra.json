@@ -1,0 +1,9 @@
+{
+  "name": "DashboardRSSReader",
+  "type": "plugin",
+  "name_in_evo": "DashboardRSSReader",
+  "category": "Widgets",
+  "description": "Dashboard RSS widget for Evolution CMS",
+  "author": "Nicola1971",
+  "image": "assets/plugins/dashboardrss/thumb.webp"
+}
