@@ -1,7 +1,7 @@
 <?php
 /**
  * DashboardRSS - widget RSS per la dashboard di Evolution CMS
- * Compatibile PHP 7.4 - 8.4, Evo 1.4.x e 3.x (SimplePie o dg/rss-php)
+ * Compatibile PHP 7.4 - 8.4, Evo 1.4.x e 3.x (SimplePie, dg/rss-php o lettore interno)
  */
 if (!defined('MODX_BASE_PATH')) { die('What are you doing? Get out of here!'); }
 
@@ -98,15 +98,20 @@ if ($pluginid > 0 && $modx->hasPermission('edit_plugin')) {
 $modx->setPlaceholder('button_pl_config', $button_pl_config);
 
 // --- Feed ---
-// Librerie supportate:
+// Lettori supportati, nell'ordine:
 //  - SimplePie (Evo 1.4.x, Evo 3.0-3.3)
-//  - dg/rss-php, classe \Feed (Evo 3.5+, il core non include più SimplePie)
+//  - dg/rss-php, classe \Feed (Evo 3.5+)
+//  - lettore interno con SimpleXML (Evo 3.1.x CE e ogni installazione senza librerie RSS)
 $feedCache = MODX_BASE_PATH . 'assets/cache/rss';
 if (!is_dir($feedCache)) {
     $perms = octdec((string)($modx->getConfig('new_folder_permissions') ?: '0755'));
     @mkdir($feedCache, $perms ?: 0755, true);
 }
 $cacheOk = is_dir($feedCache) && is_writable($feedCache);
+// Impedisce l'elenco dei file della cartella, come le altre cartelle di assets/cache
+if ($cacheOk && !is_file($feedCache . '/index.html')) {
+    @file_put_contents($feedCache . '/index.html', "<h2>Unauthorized access</h2>\nYou're not allowed to access file folder");
+}
 
 $entries = null;   // array di ['href','title','ts','content'], null = nessuna libreria
 $feedError = false;
@@ -186,10 +191,129 @@ if ($FeedUrl === '') {
         } finally {
             error_clear_last();
         }
+    } else {
+        // --- Lettore interno (nessuna libreria RSS disponibile) ---
+        $entries = array();
+        try {
+            if (!filter_var($FeedUrl, FILTER_VALIDATE_URL)
+                || !in_array(strtolower((string)parse_url($FeedUrl, PHP_URL_SCHEME)), array('http', 'https'), true)) {
+                throw new \InvalidArgumentException('Invalid feed URL.');
+            }
+            $maxBytes  = 5 * 1024 * 1024;
+            $cacheFile = $feedCache . '/dashboardrss_' . md5($FeedUrl) . '.xml';
+            $xmlString = '';
+            $fromCache = false;
+
+            if ($cacheOk && is_file($cacheFile) && (time() - filemtime($cacheFile)) < 3600) {
+                $xmlString = (string)file_get_contents($cacheFile);
+                $fromCache = true;
+            }
+
+            if ($xmlString === '') {
+                $ua = 'Mozilla/5.0 (compatible; DashboardRSSReader; Evolution CMS)';
+                if (class_exists('GuzzleHttp\Client')) {
+                    $client = new \GuzzleHttp\Client(array(
+                        'timeout' => 10, 'connect_timeout' => 5,
+                        'headers' => array('User-Agent' => $ua, 'Accept' => 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*'),
+                        'http_errors' => false,
+                    ));
+                    $res = $client->request('GET', $FeedUrl);
+                    if ($res->getStatusCode() === 200) {
+                        $xmlString = (string)$res->getBody()->read($maxBytes);
+                    }
+                } elseif (function_exists('curl_init')) {
+                    $ch = curl_init($FeedUrl);
+                    curl_setopt_array($ch, array(
+                        CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 5,
+                        CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+                        CURLOPT_TIMEOUT => 10, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_USERAGENT => $ua,
+                    ));
+                    $body = curl_exec($ch);
+                    if ($body !== false && (int)curl_getinfo($ch, CURLINFO_HTTP_CODE) === 200) {
+                        $xmlString = substr((string)$body, 0, $maxBytes);
+                    }
+                    curl_close($ch);
+                } elseif (ini_get('allow_url_fopen')) {
+                    $ctx = stream_context_create(array('http' => array('timeout' => 10, 'user_agent' => $ua)));
+                    $body = @file_get_contents($FeedUrl, false, $ctx, 0, $maxBytes);
+                    $xmlString = ($body === false) ? '' : $body;
+                }
+                // Download fallito: usa la copia scaduta, se c'è
+                if ($xmlString === '' && $cacheOk && is_file($cacheFile)) {
+                    $xmlString = (string)file_get_contents($cacheFile);
+                    $fromCache = true;
+                }
+            }
+
+            if (trim($xmlString) === '') {
+                throw new \RuntimeException('Empty feed.');
+            }
+
+            $prevLibxml = libxml_use_internal_errors(true);
+            $xml = simplexml_load_string($xmlString, 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET);
+            libxml_clear_errors();
+            libxml_use_internal_errors($prevLibxml);
+            if ($xml === false) {
+                throw new \RuntimeException('Invalid XML.');
+            }
+
+            $nsContent = 'http://purl.org/rss/1.0/modules/content/';
+            $nsDc      = 'http://purl.org/dc/elements/1.1/';
+            $root      = strtolower($xml->getName());
+
+            if ($root === 'feed') {
+                // Atom
+                foreach ($xml->entry as $item) {
+                    if (count($entries) >= $itemsNumber) { break; }
+                    $link = '';
+                    foreach ($item->link as $l) {
+                        $a = $l->attributes();
+                        if (isset($a['href']) && (!isset($a['rel']) || (string)$a['rel'] === 'alternate')) {
+                            $link = (string)$a['href'];
+                            break;
+                        }
+                    }
+                    $date = (string)($item->published ?: $item->updated);
+                    $content = trim((string)$item->content) !== '' ? (string)$item->content : (string)$item->summary;
+                    $entries[] = array(
+                        'href' => $link, 'title' => (string)$item->title,
+                        'ts' => $date !== '' ? (int)strtotime($date) : 0, 'content' => $content,
+                    );
+                }
+            } else {
+                // RSS 2.0 (rss > channel > item) o RSS 1.0 / RDF (rdf:RDF > item)
+                if ($root === 'rss') {
+                    $items = $xml->channel->item;
+                } else {
+                    $items = $xml->children('http://purl.org/rss/1.0/')->item;
+                }
+                foreach ($items as $item) {
+                    if (count($entries) >= $itemsNumber) { break; }
+                    $encoded = (string)$item->children($nsContent)->encoded;
+                    $date    = (string)$item->pubDate;
+                    if ($date === '') {
+                        $date = (string)$item->children($nsDc)->date;
+                    }
+                    $entries[] = array(
+                        'href'    => trim((string)$item->link),
+                        'title'   => (string)$item->title,
+                        'ts'      => $date !== '' ? (int)strtotime($date) : 0,
+                        'content' => trim($encoded) !== '' ? $encoded : (string)$item->description,
+                    );
+                }
+            }
+
+            if (!empty($entries) && !$fromCache && $cacheOk) {
+                @file_put_contents($cacheFile, $xmlString, LOCK_EX);
+            }
+        } catch (\Throwable $ex) {
+            $feedError = true;
+            $entries = array();
+        }
     }
 
     if ($entries === null) {
-        $rssoutput = '<p class="p-2">No RSS library found (SimplePie or dg/rss-php).</p>';
+        $rssoutput = '<p class="p-2">No RSS reader available.</p>';
     } elseif ($feedError || empty($entries)) {
         $rssoutput = '<p class="p-2">Failed to retrieve ' . $esc($FeedUrl) . '</p>';
     } else {
